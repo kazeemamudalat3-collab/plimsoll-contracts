@@ -44,6 +44,18 @@ Testnet: PUSD was listed in
 with `code = "PUSD"` and
 `issuer = GBIE3ANCRVCBWETUZXWYKRMP27LQVJHX757XXAQUT3LYHVTNFPPPXEY4`.
 
+### `asset_delisted`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `asset_delisted` | `Symbol` |
+| topic 1 | `sac` | `Address` (contract) |
+
+No data map. Raised by `delist_asset` for one asset, and once per asset by
+`batch_delist`. Every reporter whose figure still counted must have retracted
+with `retract_reserve` first; the asset can be listed again later with
+`list_asset`.
+
 ### `supply_posted`
 
 | | Name | Type |
@@ -347,6 +359,42 @@ deposit has been made while coverage was failing.
 
 Withdrawal is not gated on coverage. Amounts above the configured threshold
 also require the vault's secondary approver. No testnet example yet.
+
+### `bond_locked`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `bond_locked` | `Symbol` |
+| topic 1 | `reporter` | `Address` (account) |
+| data | `amount` | `i128` |
+| data | `bond_after` | `i128` |
+
+Raised by `lock_bond` after the reporter's tokens move into the vault.
+`bond_after` is the reporter's total locked bond after the top-up.
+
+### `bond_withdrawn`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `bond_withdrawn` | `Symbol` |
+| topic 1 | `reporter` | `Address` (account) |
+| data | `amount` | `i128` |
+
+Raised by `withdraw_bond` after the whole bond is returned to an active
+reporter. A dark reporter cannot withdraw; the call fails with `ReporterDark`
+and keeps the bond locked.
+
+### `bond_forfeited`
+
+| | Name | Type |
+| --- | --- | --- |
+| topic 0 | `bond_forfeited` | `Symbol` |
+| topic 1 | `reporter` | `Address` (account) |
+| data | `amount` | `i128` |
+| data | `recipient` | `Address` (account) |
+
+Raised by `forfeit_bond` after a dark reporter's bond is transferred to the
+vault's `approver`. The call is permissionless once the reporter is dark.
 
 ## Reading these events
 

@@ -136,12 +136,12 @@ All three contracts use the same TTL policy, defined in `plimsoll-types`:
 
 | Entry | Extended by |
 | --- | --- |
-| `Admin`, `Registry`, `Paused` (instance) | `__constructor`, `transfer_admin`, `list_asset`, `post_supply`, `post_reserve`, `pause`, `unpause`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` |
-| `Asset(Address)` (persistent) | `list_asset` (write), `get_asset` (read) |
+| `Admin`, `Registry`, `Paused` (instance) | `__constructor`, `transfer_admin`, `list_asset`, `delist_asset`, `batch_delist`, `post_supply`, `post_reserve`, `pause`, `unpause`, `propose_upgrade`, `execute_upgrade`, `cancel_upgrade` |
+| `Asset(Address)` (persistent) | `list_asset` (write), `get_asset` (read), `delist_asset` / `batch_delist` (remove) |
 | `Supply(Address)` (persistent) | `post_supply` (write), `get_supply`, `coverage`, `is_covered`, `coverage_status` (read) |
 | `NativeSupply(Address)` (persistent) | `enable_native_supply` (write), `native_supply_token`, `coverage`, `is_covered`, `coverage_status` (read) |
 | `Report(Address, Tier)` (persistent) | `post_reserve` (write), `get_report`, `get_reports`, `coverage`, `is_covered`, `coverage_status` (read) |
-| `Assets` (persistent) | `list_asset` (write), `asset_reporter_pairs` (read) |
+| `Assets` (persistent) | `list_asset` (write), `delist_asset` / `batch_delist` (write), `asset_reporter_pairs` (read) |
 
 **covered-vault**
 
@@ -149,6 +149,7 @@ All three contracts use the same TTL policy, defined in `plimsoll-types`:
 | --- | --- |
 | `Config` (instance) | `__constructor`, `deposit`, `withdraw` |
 | `Balance(Address)` (persistent) | `deposit` (write), `withdraw` (write), `balance` (read) |
+| `Bond(Address)` (persistent) | `lock_bond`, `withdraw_bond`, `forfeit_bond` (write), `bond_of`, `is_reporter_dark` (read) |
 
 ### Archival behaviour
 
@@ -316,6 +317,8 @@ data layouts, with real testnet examples, are in [EVENTS.md](EVENTS.md).
 | --- | --- | --- | --- | --- |
 | `__constructor(admin: Address, registry: Address)` | — | — | — | — |
 | `list_asset(sac: Address)` | none (permissionless) | `AssetRecord` | `NotAStellarAsset`, `AlreadyListed` | `asset_listed {sac} code, issuer` |
+| `delist_asset(sac: Address)` | admin | `()` | `AssetNotListed`, `ReportersNotWithdrawn` | `asset_delisted {sac}` |
+| `batch_delist(assets: Vec<Address>)` | admin | `()` | `AssetNotListed`, `ReportersNotWithdrawn` | one `asset_delisted {sac}` per asset removed |
 | `post_supply(poster: Address, sac: Address, amount: i128, ledger: u32, breakdown_hash: BytesN<32>)` | poster | `()` | `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `FutureLedger`, `LedgerTooOld`, `StaleLedger` | `supply_posted {sac} amount, ledger, breakdown_hash, poster` |
 | `post_reserve(reporter: Address, sac: Address, amount: i128, as_of: u64, doc_hash: BytesN<32>, doc_uri: String)` | reporter | `Tier` | `NotReporter`, `AssetNotListed`, `InvalidAmount`, `FutureTimestamp`, `StaleReport`, `InvalidUri`, `ImplausibleAmount`, `TooManyReporters` | `reserve_posted {sac, tier} amount, as_of, reporter, doc_hash, doc_uri` |
 | `retract_reserve(reporter: Address, sac: Address)` | reporter | `()` | `AssetNotListed`, `NotReporter`, `NoReportToRetract` | `reserve_retracted {sac, tier} reporter, as_of` |
@@ -348,6 +351,18 @@ Rules:
   `CODE:ISSUER`; the code and issuer are parsed from it, so nobody can list a
   look-alike token under a real issuer's name. Native XLM (`name() ==
   "native"`) is rejected: it has no issuer and no reserves.
+- `delist_asset` and `batch_delist` are admin-gated. Every reporter whose
+  stored figure still counts must first call `retract_reserve`; while one
+  remains, the call fails with `ReportersNotWithdrawn`. A report from a
+  revoked or re-roled reporter does not count and does not block. Delisting
+  removes the asset record, supply snapshot, native-supply opt-in, every
+  stored report and reporter index entry, the asset's own alias and any alias
+  pointing at it, and takes the asset out of the `Assets` index. All counting
+  reporters must have retracted, so no live figure disappears silently. The
+  same SAC can be listed again afterwards with `list_asset`. `batch_delist`
+  checks every asset before it removes any, ignores duplicate addresses, and
+  reverts the whole batch if any asset is unlisted or still has a counting
+  reporter.
 - `post_reserve` tier resolution: if `reporter == asset.issuer` the tier is
   `IssuerSigned` (the classic issuer account signs the Soroban auth entry).
   Otherwise the registry role decides: `Auditor → AuditorSigned`,
@@ -421,7 +436,7 @@ Errors (`LedgerError`): `NotAStellarAsset = 1`, `AlreadyListed = 2`,
 `ImplausibleAmount = 12`, `TooManyReporters = 13`,
 `UpgradeNotProposed = 14`, `UpgradeDelayNotElapsed = 15`,
 `SelfAlias = 16`, `Paused = 17`, `LedgerTooOld = 18`, `NoReportToRetract = 19`,
-`InsufficientStake = 20`.
+`InsufficientStake = 20`, `ReportersNotWithdrawn = 21`.
 Causes, remedies and the order they are checked in: [ERRORS.md](ERRORS.md#ledgererror).
 
 ### Emergency pause
@@ -546,6 +561,11 @@ configured threshold also require an approver.
 | `__constructor(ledger: Address, asset: Address, min_bps: u32, max_age: u64, min_tier: Tier, approver: Address, large_withdrawal_threshold: i128)` | — | — | `InvalidThreshold` | — |
 | `deposit(from: Address, amount: i128)` | from | `i128` new balance | `InvalidAmount`, `NotCovered` | `deposited {from} amount` |
 | `withdraw(to: Address, amount: i128)` | to and approver when `amount > large_withdrawal_threshold` | `i128` new balance | `InvalidAmount`, `InsufficientBalance` | `withdrawn {to} amount` |
+| `lock_bond(reporter: Address, amount: i128)` | reporter | `i128` total bond | `InvalidAmount` | `bond_locked {reporter} amount, bond_after` |
+| `withdraw_bond(reporter: Address)` | reporter | `i128` returned amount | `NoBond`, `ReporterDark` | `bond_withdrawn {reporter} amount` |
+| `forfeit_bond(reporter: Address)` | none (permissionless once dark) | `i128` forfeited amount | `NoBond`, `ReporterNotDark` | `bond_forfeited {reporter} amount, recipient` |
+| `bond_of(reporter: Address)` | — | `i128` | — | — |
+| `is_reporter_dark(reporter: Address)` | — | `bool` | — | — |
 
 | `__constructor(ledger: Address, asset: Address, min_bps: u32, max_age: u64, min_tier: Tier)` | — | — | — | — |
 | `deposit(from: Address, amount: i128)` | from | `i128` new balance | `InvalidAmount`, `NotCovered` | `deposited {from} amount`, `coverage_dropped {asset}` |
@@ -584,8 +604,33 @@ transaction back, and a rolled-back transaction keeps no events. A keeper
 therefore cannot learn about a coverage drop from a refused deposit, only from
 the `coverage_dropped` event on one that succeeds, or from `can_deposit()`.
 
+### Coverage bond
+
+A reporter locks a coverage bond in the vault to back its promise to keep
+posting reserve figures for the vault's asset. `lock_bond(reporter, amount)`
+requires the reporter's auth, transfers `amount` of the vault asset from the
+reporter into the vault, and adds it to the reporter's `Bond(Address)` entry; a
+second call tops up the same bond and keeps the original lock time. The bond is
+separate from deposit `Balance` entries, so `withdraw` and `deposit` never
+touch it.
+
+A reporter has gone dark when the coverage ledger's
+`reporter_last_post(reporter, asset)` is older than `max_age` seconds (the same
+`max_age` the vault uses for coverage), or, when the reporter has never posted
+for the asset, more than `max_age` seconds after the bond was locked. A reporter
+within the window, exactly at the boundary, is not dark. While the ledger is
+paused the test is frozen and nobody is dark, because posting is paused too.
+
+`withdraw_bond(reporter)` returns the whole bond to the reporter when they are
+not dark; once dark it fails with `ReporterDark`, so the bond cannot be pulled
+out ahead of a forfeiture. `forfeit_bond(reporter)` is permissionless: anyone
+may call it once the reporter is dark, and the vault transfers the bond to its
+configured `approver`. `bond_of` returns the locked amount (zero when none),
+and `is_reporter_dark` reports the condition (false without a bond).
+
 Errors (`VaultError`): `InvalidAmount = 1`, `NotCovered = 2`,
-`InsufficientBalance = 3`, `InvalidThreshold = 4`. Causes and remedies, and the
+`InsufficientBalance = 3`, `InvalidThreshold = 4`, `NoBond = 5`,
+`ReporterNotDark = 6`, `ReporterDark = 7`. Causes and remedies, and the
 asset-contract errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror).
 
 ## User flow → function map
@@ -604,6 +649,9 @@ asset-contract errors a vault call can surface: [ERRORS.md](ERRORS.md#vaulterror
 | Lending pool refuses an under-backed asset | `coverage-ledger.is_covered` (see `covered-vault`) |
 | Front end shows whether the vault is taking deposits | `covered-vault.can_deposit` |
 | Keeper restates reserves after the vault reports a coverage drop | `covered-vault.deposit` (emits `coverage_dropped`) |
+| Maintainer delists an asset after reporters withdraw | `coverage-ledger.delist_asset`, `batch_delist` |
+| Reporter locks or reclaims a coverage bond | `covered-vault.lock_bond`, `withdraw_bond` |
+| Keeper forfeits a bond after a reporter goes dark | `covered-vault.forfeit_bond` |
 
 ## Out of scope for v0.1
 

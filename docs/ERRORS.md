@@ -79,6 +79,7 @@ codes as literal numbers, so a renumbering fails CI.
 | 18 | | [`LedgerTooOld`](#18-ledgertooold) | |
 | 19 | | [`NoReportToRetract`](#19-noreporttoretract) | |
 | 20 | | [`InsufficientStake`](#20-insufficientstake) | |
+| 21 | | [`ReportersNotWithdrawn`](#21-reportersnotwithdrawn) | |
 
 ## RegistryError
 
@@ -148,6 +149,8 @@ when several apply the caller sees the first:
 | `post_supply` | auth, `Paused`, `NotSupplyPoster`, `AssetNotListed`, `InsufficientStake`, `InvalidAmount`, `FutureLedger`, `LedgerTooOld`, `StaleLedger` |
 | `post_reserve` | auth, `Paused`, `AssetNotListed`, `NotReporter`, `InvalidAmount`, `InvalidUri`, `FutureTimestamp`, `ImplausibleAmount`, `StaleReport`, `TooManyReporters` |
 | `retract_reserve` | auth, `AssetNotListed`, `NotReporter`, `NoReportToRetract` |
+| `delist_asset` | auth, `AssetNotListed`, `ReportersNotWithdrawn` |
+| `batch_delist` | auth, `AssetNotListed`, `ReportersNotWithdrawn` |
 | `enable_native_supply` | auth, `AssetNotListed` |
 
 ### 1 `NotAStellarAsset`
@@ -339,6 +342,16 @@ when several apply the caller sees the first:
 - **Remedy:** Sign with the address that posted the report, and confirm the
   report still exists at the reporter's current tier.
 
+### 21 `ReportersNotWithdrawn`
+
+- **Raised by:** `delist_asset(sac)` and `batch_delist(assets)`.
+- **Cause:** At least one reporter still has a stored report for the asset
+  whose reporter is still entitled to its tier. Reports from revoked or
+  re-roled reporters do not block delisting.
+- **Remedy:** Have every remaining reporter call `retract_reserve(reporter, sac)`
+  first, then delist again. For a batch, check every asset: the whole batch
+  reverts while any asset still has a counting reporter.
+
 ## VaultError
 
 Raised by `covered-vault`, the reference consumer. These are the errors end
@@ -384,6 +397,32 @@ users meet most.
 - **Raised by:** the vault constructor.
 - **Cause:** `large_withdrawal_threshold` is negative.
 - **Remedy:** Configure a non-negative amount in the asset's smallest unit.
+
+### 5 `NoBond`
+
+- **Raised by:** `withdraw_bond(reporter)` and `forfeit_bond(reporter)`.
+- **Cause:** The reporter has no locked coverage bond in the vault.
+- **Remedy:** Check `bond_of(reporter)` first; only a reporter with a positive
+  bond can withdraw it or have it forfeited.
+
+### 6 `ReporterNotDark`
+
+- **Raised by:** `forfeit_bond(reporter)`.
+- **Cause:** The reporter is still active: their latest reserve report for the
+  vault asset is within `max_age` seconds, or a never-posted reporter is still
+  inside the grace window measured from when the bond was locked. The check is
+  also false while the coverage ledger is paused.
+- **Remedy:** Wait until `is_reporter_dark(reporter)` is true, then call
+  `forfeit_bond` again. The bond is not changed by a refused call.
+
+### 7 `ReporterDark`
+
+- **Raised by:** `withdraw_bond(reporter)`.
+- **Cause:** The reporter has gone dark, so the bond must stay locked for a
+  possible forfeiture instead of being returned.
+- **Remedy:** The bond can no longer be withdrawn by the reporter; once
+  `is_reporter_dark` is true anyone may call `forfeit_bond` to send it to the
+  vault's approver.
 
 ## Errors from the asset contract
 
