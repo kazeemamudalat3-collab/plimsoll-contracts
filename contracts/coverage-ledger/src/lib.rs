@@ -78,6 +78,7 @@ pub enum LedgerError {
     LedgerTooOld = 18,
     NoReportToRetract = 19,
     InsufficientStake = 20,
+    ReportersNotWithdrawn = 21,
 }
 
 #[contractevent]
@@ -87,6 +88,13 @@ pub struct AssetListed {
     pub sac: Address,
     pub code: String,
     pub issuer: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetDelisted {
+    #[topic]
+    pub sac: Address,
 }
 
 #[contractevent]
@@ -481,6 +489,75 @@ fn reclaim_slots(
     kept
 }
 
+/// True when any stored report for `sac` still counts. A delist waits until
+/// every such reporter has retracted, so no figure disappears silently.
+/// Reports from revoked or re-roled reporters do not count and do not block.
+fn active_reporters_remain(env: &Env, sac: &Address) -> bool {
+    let registry = RegistryClient::new(env, &registry(env));
+    for tier in Tier::ALL_DESC {
+        for report in reports_at(env, sac, tier).iter() {
+            if counts(&registry, &report) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove every entry stored for `sac` and take it out of the `Assets` index.
+/// Callers have already checked that no counting report remains.
+fn remove_asset_data(env: &Env, sac: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Asset(sac.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Supply(sac.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::NativeSupply(sac.clone()));
+    env.storage()
+        .persistent()
+        .remove(&DataKey::Alias(sac.clone()));
+    for tier in Tier::ALL_DESC {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Report(sac.clone(), tier));
+        let index_key = DataKey::Reporters(sac.clone(), tier);
+        if let Some(index) = env
+            .storage()
+            .persistent()
+            .get::<_, Vec<Address>>(&index_key)
+        {
+            for reporter in index.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::ReportBy(sac.clone(), tier, reporter));
+            }
+            env.storage().persistent().remove(&index_key);
+        }
+    }
+    let mut remaining = Vec::new(env);
+    for listed in assets(env).iter() {
+        if listed == *sac {
+            continue;
+        }
+        if let Some(target) = read_persistent::<Address>(env, &DataKey::Alias(listed.clone())) {
+            if target == *sac {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::Alias(listed.clone()));
+            }
+        }
+        remaining.push_back(listed);
+    }
+    if remaining.is_empty() {
+        env.storage().persistent().remove(&DataKey::Assets);
+    } else {
+        write_persistent(env, &DataKey::Assets, &remaining);
+    }
+}
+
 #[contractimpl]
 impl CoverageLedger {
     pub fn __constructor(env: Env, admin: Address, registry: Address) {
@@ -525,6 +602,45 @@ impl CoverageLedger {
         bump_instance(&env);
         AssetListed { sac, code, issuer }.publish(&env);
         record
+    }
+
+    /// Delist `sac`. Every reporter whose figures still count must retract
+    /// them first with `retract_reserve`; otherwise this fails with
+    /// `ReportersNotWithdrawn`. Removes the asset record, supply snapshot,
+    /// every stored report and index entry, the native-supply opt-in, its own
+    /// alias and any alias pointing at it, and takes it out of the `Assets`
+    /// index. The same SAC may be listed again afterwards.
+    pub fn delist_asset(env: Env, sac: Address) {
+        admin(&env).require_auth();
+        ensure_listed(&env, &sac);
+        if active_reporters_remain(&env, &sac) {
+            panic_with_error!(&env, LedgerError::ReportersNotWithdrawn);
+        }
+        remove_asset_data(&env, &sac);
+        bump_instance(&env);
+        AssetDelisted { sac }.publish(&env);
+    }
+
+    /// Delist several assets in one call. Duplicate addresses are ignored.
+    /// Every asset must be listed and have no counting report; any failure
+    /// reverts the whole batch.
+    pub fn batch_delist(env: Env, assets_to_remove: Vec<Address>) {
+        admin(&env).require_auth();
+        let mut unique = Vec::new(&env);
+        for sac in assets_to_remove.iter() {
+            if unique.contains(&sac) {
+                continue;
+            }
+            ensure_listed(&env, &sac);
+            if active_reporters_remain(&env, &sac) {
+                panic_with_error!(&env, LedgerError::ReportersNotWithdrawn);
+            }
+            unique.push_back(sac);
+        }
+        for sac in unique.iter() {
+            remove_asset_data(&env, &sac);
+            AssetDelisted { sac }.publish(&env);
+        }
     }
 
     /// Record the circulating supply of `sac` as computed at `ledger`.

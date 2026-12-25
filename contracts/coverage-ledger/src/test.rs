@@ -2664,3 +2664,127 @@ fn a_failing_native_query_without_a_snapshot_is_uncovered() {
         CoverageStatus::Uncovered
     );
 }
+
+// ---- asset delisting (#263) ------------------------------------------------
+
+#[test]
+fn delist_asset_requires_every_counting_reporter_to_retract() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.auditor, 90 * UNIT, T0);
+
+    assert_eq!(
+        f.ledger.try_delist_asset(&f.sac),
+        Err(Ok(LedgerError::ReportersNotWithdrawn.into()))
+    );
+    assert!(f.ledger.get_asset(&f.sac).is_some());
+
+    f.ledger.retract_reserve(&f.auditor, &f.sac);
+    f.ledger.delist_asset(&f.sac);
+
+    let (topics, _) = last_ledger_event(&f);
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "asset_delisted"), f.sac.clone()).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    assert!(f.ledger.get_asset(&f.sac).is_none());
+    assert!(f.ledger.get_supply(&f.sac).is_none());
+    assert!(f.ledger.get_reports(&f.sac).is_empty());
+    assert_eq!(f.ledger.coverage(&f.sac, &Tier::Transcribed), None);
+}
+
+#[test]
+fn delist_asset_ignores_a_revoked_reporters_leftover_report() {
+    let f = listed();
+    post(&f, &f.auditor, UNIT, T0);
+    f.registry.revoke(&f.auditor);
+
+    f.ledger.delist_asset(&f.sac);
+
+    assert!(f.ledger.get_asset(&f.sac).is_none());
+    assert!(f.ledger.get_reports(&f.sac).is_empty());
+}
+
+#[test]
+fn delisted_asset_can_be_listed_again() {
+    let f = listed();
+    supply(&f, 100 * UNIT);
+    post(&f, &f.issuer, 100 * UNIT, T0);
+    f.ledger.retract_reserve(&f.issuer, &f.sac);
+    f.ledger.delist_asset(&f.sac);
+
+    let record = f.ledger.list_asset(&f.sac);
+    assert_eq!(record.sac, f.sac);
+    assert!(f.ledger.get_asset(&f.sac).is_some());
+    assert!(f.ledger.get_supply(&f.sac).is_none());
+    assert!(f.ledger.get_reports(&f.sac).is_empty());
+}
+
+#[test]
+fn delist_asset_removes_aliases_pointing_at_it() {
+    let f = listed();
+    let new_sac = second_sac(&f);
+    f.ledger.alias_asset(&f.sac, &new_sac);
+
+    f.ledger.delist_asset(&new_sac);
+
+    assert_eq!(f.ledger.get_alias(&f.sac), None);
+    assert!(f.ledger.get_asset(&new_sac).is_none());
+    assert!(f.ledger.get_asset(&f.sac).is_some());
+}
+
+#[test]
+fn delist_asset_rejects_an_unlisted_asset() {
+    let f = setup();
+    assert_eq!(
+        f.ledger.try_delist_asset(&f.sac),
+        Err(Ok(LedgerError::AssetNotListed.into()))
+    );
+}
+
+#[test]
+fn delist_asset_requires_admin_auth() {
+    let f = listed();
+    authorise_only(&f, &[]);
+    assert_eq!(f.ledger.try_delist_asset(&f.sac), Err(Ok(auth_failure())));
+}
+
+#[test]
+fn batch_delist_checks_every_asset_before_removing_any() {
+    let f = listed();
+    let other = second_sac(&f);
+    post(&f, &f.auditor, UNIT, T0);
+
+    let batch = Vec::from_array(&f.env, [other.clone(), f.sac.clone()]);
+    assert_eq!(
+        f.ledger.try_batch_delist(&batch),
+        Err(Ok(LedgerError::ReportersNotWithdrawn.into()))
+    );
+    assert!(f.ledger.get_asset(&other).is_some());
+    assert!(f.ledger.get_asset(&f.sac).is_some());
+
+    f.ledger.retract_reserve(&f.auditor, &f.sac);
+    f.ledger.batch_delist(&batch);
+    assert!(f.ledger.get_asset(&other).is_none());
+    assert!(f.ledger.get_asset(&f.sac).is_none());
+}
+
+#[test]
+fn batch_delist_ignores_duplicates_and_requires_admin_auth() {
+    let f = listed();
+    let dup = Vec::from_array(&f.env, [f.sac.clone(), f.sac.clone()]);
+    authorise_only(&f, &[]);
+    assert_eq!(f.ledger.try_batch_delist(&dup), Err(Ok(auth_failure())));
+
+    f.env.mock_all_auths();
+    let events_before = f
+        .env
+        .events()
+        .all()
+        .filter_by_contract(&f.ledger.address)
+        .events()
+        .len();
+    f.ledger.batch_delist(&dup);
+    let events = f.env.events().all().filter_by_contract(&f.ledger.address);
+    assert_eq!(events.events().len(), events_before + 1);
+    assert!(f.ledger.get_asset(&f.sac).is_none());
+}
