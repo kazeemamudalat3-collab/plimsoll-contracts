@@ -340,6 +340,16 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
     f.ledger.transfer_admin(&next_admin);
     events.extend(take(&f.env, &f.ledger_id));
 
+    // Every counting reporter retracts first, then the admin delists the asset.
+    f.ledger.retract_reserve(&f.issuer, &f.sac);
+    events.extend(take(&f.env, &f.ledger_id));
+    f.ledger.retract_reserve(&f.auditor, &f.sac);
+    events.extend(take(&f.env, &f.ledger_id));
+    f.ledger.retract_reserve(&f.transcriber, &f.sac);
+    events.extend(take(&f.env, &f.ledger_id));
+    f.ledger.delist_asset(&f.sac);
+    events.extend(take(&f.env, &f.ledger_id));
+
     let wasm_hash = f
         .env
         .deployer()
@@ -365,6 +375,8 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
         "asset_listed",
         "supply_posted",
         "reserve_posted",
+        "reserve_retracted",
+        "asset_delisted",
         "native_supply_enabled",
         "paused",
         "unpaused",
@@ -407,6 +419,7 @@ fn covered_vault_event_schema_matches_the_snapshot() {
         &soroban_sdk::String::from_str(&f.env, "https://issuer.example/reserves.pdf"),
     );
 
+    let approver = Address::generate(&f.env);
     let vault_id = f.env.register(
         CoveredVault,
         (
@@ -415,7 +428,7 @@ fn covered_vault_event_schema_matches_the_snapshot() {
             10_000u32,
             DAY,
             Tier::IssuerSigned,
-            Address::generate(&f.env),
+            approver,
             50 * UNIT,
         ),
     );
@@ -431,8 +444,27 @@ fn covered_vault_event_schema_matches_the_snapshot() {
     vault.withdraw(&user, &(10 * UNIT));
     events.extend(take(&f.env, &vault_id));
 
+    vault.lock_bond(&user, &(10 * UNIT));
+    events.extend(take(&f.env, &vault_id));
+
+    vault.withdraw_bond(&user);
+    events.extend(take(&f.env, &vault_id));
+
+    vault.lock_bond(&user, &(10 * UNIT));
+    events.extend(take(&f.env, &vault_id));
+
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+    vault.forfeit_bond(&user);
+    events.extend(take(&f.env, &vault_id));
+
     let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
-    for expected in ["deposited", "withdrawn"] {
+    for expected in [
+        "deposited",
+        "withdrawn",
+        "bond_locked",
+        "bond_withdrawn",
+        "bond_forfeited",
+    ] {
         assert!(
             names.contains(&expected),
             "the harness did not emit {expected}; events: {names:?}"

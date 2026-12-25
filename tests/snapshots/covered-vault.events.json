@@ -20,6 +20,49 @@
       "data": {
         "amount": 100000000
       }
+    },
+    {
+      "name": "bond_locked",
+      "topics": [
+        "bond_locked",
+        "<account>"
+      ],
+      "data": {
+        "amount": 100000000,
+        "bond_after": 100000000
+      }
+    },
+    {
+      "name": "bond_withdrawn",
+      "topics": [
+        "bond_withdrawn",
+        "<account>"
+      ],
+      "data": {
+        "amount": 100000000
+      }
+    },
+    {
+      "name": "bond_locked",
+      "topics": [
+        "bond_locked",
+        "<account>"
+      ],
+      "data": {
+        "amount": 100000000,
+        "bond_after": 100000000
+      }
+    },
+    {
+      "name": "bond_forfeited",
+      "topics": [
+        "bond_forfeited",
+        "<account>"
+      ],
+      "data": {
+        "amount": 100000000,
+        "recipient": "<account>"
+      }
     }
   ]
 }
