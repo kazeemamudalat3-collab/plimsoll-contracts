@@ -23,6 +23,7 @@ struct Fixture {
     sac: Address,
     issuer: Address,
     poster: Address,
+    auditor: Address,
     user: Address,
     approver: Address,
 }
@@ -53,6 +54,8 @@ fn setup() -> Fixture {
         &Role::SupplyPoster,
         &String::from_str(&env, "indexer"),
     );
+    let auditor = Address::generate(&env);
+    registry.set_reporter(&auditor, &Role::Auditor, &String::from_str(&env, "auditor"));
 
     let approver = Address::generate(&env);
     let vault_id = env.register(
@@ -81,6 +84,7 @@ fn setup() -> Fixture {
         sac,
         issuer,
         poster,
+        auditor,
         user,
         approver,
     }
@@ -438,4 +442,258 @@ fn deposit_propagates_a_paused_ledger() {
         f.vault.try_deposit(&f.user, &UNIT),
         Err(Ok(LedgerError::Paused.into()))
     );
+}
+
+// ---- coverage bond (#268) -------------------------------------------------
+
+fn mint(f: &Fixture, to: &Address, amount: i128) {
+    StellarAssetClient::new(&f.env, &f.sac).mint(to, &amount);
+}
+
+fn report_bond(f: &Fixture) {
+    report(f, 1_000 * UNIT, 1_000 * UNIT);
+    f.ledger.post_reserve(
+        &f.auditor,
+        &f.sac,
+        &(1_000 * UNIT),
+        &T0,
+        &BytesN::from_array(&f.env, &[3; 32]),
+        &String::from_str(&f.env, "https://auditor.example/bond.pdf"),
+    );
+}
+
+#[test]
+fn lock_bond_transfers_tokens_and_records_the_bond() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+
+    let bond = f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+    let events = f.env.events().all().filter_by_contract(&f.vault.address);
+    let (topics, data) = decode_event(&f.env, events.events().last().unwrap());
+
+    assert_eq!(bond, 30 * UNIT);
+    assert_eq!(f.vault.bond_of(&f.auditor), 30 * UNIT);
+    assert_eq!(f.token.balance(&f.auditor), 70 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 30 * UNIT);
+
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "bond_locked"), f.auditor.clone()).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    let expected_data = Map::from_array(
+        &f.env,
+        [
+            (Symbol::new(&f.env, "amount"), (30 * UNIT).into_val(&f.env)),
+            (
+                Symbol::new(&f.env, "bond_after"),
+                (30 * UNIT).into_val(&f.env),
+            ),
+        ],
+    );
+    assert_eq!(
+        Map::<Symbol, Val>::try_from_val(&f.env, &data).unwrap(),
+        expected_data
+    );
+}
+
+#[test]
+fn lock_bond_adds_to_the_existing_bond() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+
+    f.vault.lock_bond(&f.auditor, &(20 * UNIT));
+    f.env.ledger().set_timestamp(T0 + 60);
+    let bond = f.vault.lock_bond(&f.auditor, &(15 * UNIT));
+
+    assert_eq!(bond, 35 * UNIT);
+    assert_eq!(f.vault.bond_of(&f.auditor), 35 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 35 * UNIT);
+}
+
+#[test]
+fn lock_bond_rejects_non_positive_and_unauthorised_calls() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+
+    assert_eq!(
+        f.vault.try_lock_bond(&f.auditor, &0),
+        Err(Ok(VaultError::InvalidAmount.into()))
+    );
+    assert_eq!(
+        f.vault.try_lock_bond(&f.auditor, &-1),
+        Err(Ok(VaultError::InvalidAmount.into()))
+    );
+
+    f.env.mock_auths(&[]);
+    assert!(f.vault.try_lock_bond(&f.auditor, &UNIT).is_err());
+    assert_eq!(f.vault.bond_of(&f.auditor), 0);
+}
+
+#[test]
+fn withdraw_bond_returns_an_active_reporters_bond() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+
+    let returned = f.vault.withdraw_bond(&f.auditor);
+    let events = f.env.events().all().filter_by_contract(&f.vault.address);
+    let (topics, _) = decode_event(&f.env, events.events().last().unwrap());
+
+    assert_eq!(returned, 30 * UNIT);
+    assert_eq!(f.vault.bond_of(&f.auditor), 0);
+    assert_eq!(f.token.balance(&f.auditor), 100 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 0);
+
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "bond_withdrawn"), f.auditor.clone()).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+}
+
+#[test]
+fn withdraw_bond_fails_once_the_reporter_is_dark() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+
+    assert!(f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(
+        f.vault.try_withdraw_bond(&f.auditor),
+        Err(Ok(VaultError::ReporterDark.into()))
+    );
+    assert_eq!(f.vault.bond_of(&f.auditor), 30 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 30 * UNIT);
+}
+
+#[test]
+fn forfeit_bond_slashes_a_dark_reporter_to_the_approver() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+
+    let forfeited = f.vault.forfeit_bond(&f.auditor);
+    let events = f.env.events().all().filter_by_contract(&f.vault.address);
+    let (topics, data) = decode_event(&f.env, events.events().last().unwrap());
+
+    assert_eq!(forfeited, 30 * UNIT);
+    assert_eq!(f.vault.bond_of(&f.auditor), 0);
+    assert!(!f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(f.token.balance(&f.approver), 30 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 0);
+
+    let expected_topics: Vec<Val> =
+        (Symbol::new(&f.env, "bond_forfeited"), f.auditor.clone()).into_val(&f.env);
+    assert_eq!(topics, expected_topics);
+    let expected_data = Map::from_array(
+        &f.env,
+        [
+            (Symbol::new(&f.env, "amount"), (30 * UNIT).into_val(&f.env)),
+            (
+                Symbol::new(&f.env, "recipient"),
+                f.approver.clone().into_val(&f.env),
+            ),
+        ],
+    );
+    assert_eq!(
+        Map::<Symbol, Val>::try_from_val(&f.env, &data).unwrap(),
+        expected_data
+    );
+}
+
+#[test]
+fn forfeit_bond_refuses_while_the_reporter_is_active() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+
+    assert!(!f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(
+        f.vault.try_forfeit_bond(&f.auditor),
+        Err(Ok(VaultError::ReporterNotDark.into()))
+    );
+    assert_eq!(f.vault.bond_of(&f.auditor), 30 * UNIT);
+}
+
+#[test]
+fn bond_functions_without_a_bond_fail_with_no_bond() {
+    let f = setup();
+    assert_eq!(f.vault.bond_of(&f.auditor), 0);
+    assert!(!f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(
+        f.vault.try_withdraw_bond(&f.auditor),
+        Err(Ok(VaultError::NoBond.into()))
+    );
+    assert_eq!(
+        f.vault.try_forfeit_bond(&f.auditor),
+        Err(Ok(VaultError::NoBond.into()))
+    );
+}
+
+#[test]
+fn reporter_is_not_dark_at_the_max_age_boundary() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+
+    f.env.ledger().set_timestamp(T0 + DAY);
+    assert!(!f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(
+        f.vault.try_forfeit_bond(&f.auditor),
+        Err(Ok(VaultError::ReporterNotDark.into()))
+    );
+
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+    assert!(f.vault.is_reporter_dark(&f.auditor));
+}
+
+#[test]
+fn a_reporter_without_a_post_gets_a_grace_window_from_the_lock() {
+    let f = setup();
+    f.vault.lock_bond(&f.user, &(10 * UNIT));
+
+    f.env.ledger().set_timestamp(T0 + DAY);
+    assert!(!f.vault.is_reporter_dark(&f.user));
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+    assert!(f.vault.is_reporter_dark(&f.user));
+    assert_eq!(f.vault.forfeit_bond(&f.user), 10 * UNIT);
+    assert_eq!(f.token.balance(&f.approver), 10 * UNIT);
+}
+
+#[test]
+fn a_paused_ledger_freezes_bond_forfeiture() {
+    let f = setup();
+    report_bond(&f);
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(30 * UNIT));
+    f.env.ledger().set_timestamp(T0 + DAY + 1);
+    f.ledger.pause();
+
+    assert!(!f.vault.is_reporter_dark(&f.auditor));
+    assert_eq!(
+        f.vault.try_forfeit_bond(&f.auditor),
+        Err(Ok(VaultError::ReporterNotDark.into()))
+    );
+    assert_eq!(f.vault.bond_of(&f.auditor), 30 * UNIT);
+}
+
+#[test]
+fn bonds_are_separate_from_deposit_balances() {
+    let f = setup();
+    report_bond(&f);
+    f.vault.deposit(&f.user, &(100 * UNIT));
+    mint(&f, &f.auditor, 100 * UNIT);
+    f.vault.lock_bond(&f.auditor, &(40 * UNIT));
+
+    assert_eq!(f.vault.withdraw(&f.user, &(100 * UNIT)), 0);
+    assert_eq!(f.vault.bond_of(&f.auditor), 40 * UNIT);
+    assert_eq!(f.token.balance(&f.vault.address), 40 * UNIT);
+    assert_eq!(f.vault.balance(&f.user), 0);
 }

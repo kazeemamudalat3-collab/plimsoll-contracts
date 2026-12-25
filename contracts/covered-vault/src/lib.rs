@@ -31,6 +31,14 @@ pub struct VaultConfig {
 enum DataKey {
     Config,
     Balance(Address),
+    Bond(Address),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BondRecord {
+    amount: i128,
+    locked_at: u64,
 }
 
 #[contracterror]
@@ -41,6 +49,9 @@ pub enum VaultError {
     NotCovered = 2,
     InsufficientBalance = 3,
     InvalidThreshold = 4,
+    NoBond = 5,
+    ReporterNotDark = 6,
+    ReporterDark = 7,
 }
 
 #[contractevent]
@@ -66,6 +77,32 @@ pub struct Withdrawn {
 pub struct CoverageDropped {
     #[topic]
     pub asset: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondLocked {
+    #[topic]
+    pub reporter: Address,
+    pub amount: i128,
+    pub bond_after: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondWithdrawn {
+    #[topic]
+    pub reporter: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondForfeited {
+    #[topic]
+    pub reporter: Address,
+    pub amount: i128,
+    pub recipient: Address,
 }
 
 #[contract]
@@ -109,6 +146,47 @@ fn set_balance(env: &Env, who: &Address, amount: i128) {
     env.storage()
         .persistent()
         .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+}
+
+fn read_bond(env: &Env, reporter: &Address) -> Option<BondRecord> {
+    let key = DataKey::Bond(reporter.clone());
+    let bond = env.storage().persistent().get::<_, BondRecord>(&key);
+    if bond.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+    }
+    bond
+}
+
+fn write_bond(env: &Env, reporter: &Address, bond: Option<&BondRecord>) {
+    let key = DataKey::Bond(reporter.clone());
+    match bond {
+        Some(record) => {
+            env.storage().persistent().set(&key, record);
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_THRESHOLD, PERSISTENT_EXTEND_TO);
+        }
+        None => env.storage().persistent().remove(&key),
+    }
+}
+
+/// A reporter is dark when their latest reserve report for the vault asset is
+/// older than `max_age` seconds. A reporter who has never posted gets the same
+/// grace window measured from when the bond was locked. A paused ledger freezes
+/// the test, because no reporter can post while posting is paused.
+fn reporter_is_dark(env: &Env, cfg: &VaultConfig, reporter: &Address, bond: &BondRecord) -> bool {
+    let ledger = CoverageLedgerClient::new(env, &cfg.ledger);
+    if ledger.is_paused() {
+        return false;
+    }
+    let now = env.ledger().timestamp();
+    let last_active = match ledger.reporter_last_post(reporter, &cfg.asset) {
+        Some(posted_at) => posted_at.max(bond.locked_at),
+        None => bond.locked_at,
+    };
+    now.saturating_sub(last_active) > cfg.max_age
 }
 
 #[contractimpl]
@@ -211,6 +289,120 @@ impl CoveredVault {
     /// Whether a positive deposit would pass the coverage gate right now.
     pub fn can_deposit(env: Env) -> bool {
         is_open(&env, &config(&env))
+    }
+
+    /// Lock `amount` of the vault's asset as a coverage bond for `reporter`.
+    /// The tokens move into the vault and stay locked until the reporter
+    /// withdraws them while in good standing or a keeper forfeits them after
+    /// the reporter goes dark. A second lock adds to the same bond.
+    pub fn lock_bond(env: Env, reporter: Address, amount: i128) -> i128 {
+        reporter.require_auth();
+        if amount <= 0 {
+            panic_with_error!(&env, VaultError::InvalidAmount);
+        }
+        let cfg = config(&env);
+        token::TokenClient::new(&env, &cfg.asset).transfer(
+            &reporter,
+            env.current_contract_address(),
+            &amount,
+        );
+        let now = env.ledger().timestamp();
+        let mut bond = read_bond(&env, &reporter).unwrap_or(BondRecord {
+            amount: 0,
+            locked_at: now,
+        });
+        bond.amount = bond
+            .amount
+            .checked_add(amount)
+            .unwrap_or_else(|| panic_with_error!(&env, VaultError::InvalidAmount));
+        write_bond(&env, &reporter, Some(&bond));
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        BondLocked {
+            reporter,
+            amount,
+            bond_after: bond.amount,
+        }
+        .publish(&env);
+        bond.amount
+    }
+
+    /// Return a reporter's whole bond to them. Fails with `ReporterDark` once
+    /// the reporter has gone dark, so the bond cannot be pulled out from under
+    /// a pending forfeiture.
+    pub fn withdraw_bond(env: Env, reporter: Address) -> i128 {
+        reporter.require_auth();
+        let cfg = config(&env);
+        let bond = match read_bond(&env, &reporter) {
+            Some(bond) => bond,
+            None => panic_with_error!(&env, VaultError::NoBond),
+        };
+        if reporter_is_dark(&env, &cfg, &reporter, &bond) {
+            panic_with_error!(&env, VaultError::ReporterDark);
+        }
+        write_bond(&env, &reporter, None);
+        token::TokenClient::new(&env, &cfg.asset).transfer(
+            &env.current_contract_address(),
+            &reporter,
+            &bond.amount,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        BondWithdrawn {
+            reporter,
+            amount: bond.amount,
+        }
+        .publish(&env);
+        bond.amount
+    }
+
+    /// Forfeit a dark reporter's bond to the vault's approver. Permissionless
+    /// once the reporter is dark, so a keeper can enforce it without waiting
+    /// for the approver to act.
+    pub fn forfeit_bond(env: Env, reporter: Address) -> i128 {
+        let cfg = config(&env);
+        let bond = match read_bond(&env, &reporter) {
+            Some(bond) => bond,
+            None => panic_with_error!(&env, VaultError::NoBond),
+        };
+        if !reporter_is_dark(&env, &cfg, &reporter, &bond) {
+            panic_with_error!(&env, VaultError::ReporterNotDark);
+        }
+        write_bond(&env, &reporter, None);
+        token::TokenClient::new(&env, &cfg.asset).transfer(
+            &env.current_contract_address(),
+            &cfg.approver,
+            &bond.amount,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(INSTANCE_THRESHOLD, INSTANCE_EXTEND_TO);
+        BondForfeited {
+            reporter,
+            amount: bond.amount,
+            recipient: cfg.approver,
+        }
+        .publish(&env);
+        bond.amount
+    }
+
+    /// The bond `reporter` currently has locked in the vault.
+    pub fn bond_of(env: Env, reporter: Address) -> i128 {
+        read_bond(&env, &reporter)
+            .map(|bond| bond.amount)
+            .unwrap_or(0)
+    }
+
+    /// True when `reporter` has a bond and has gone dark. False without a
+    /// bond and always false while the coverage ledger is paused.
+    pub fn is_reporter_dark(env: Env, reporter: Address) -> bool {
+        let cfg = config(&env);
+        match read_bond(&env, &reporter) {
+            Some(bond) => reporter_is_dark(&env, &cfg, &reporter, &bond),
+            None => false,
+        }
     }
 }
 
