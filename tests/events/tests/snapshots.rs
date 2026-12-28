@@ -19,7 +19,7 @@ extern crate std;
 
 use coverage_ledger::{CoverageLedger, CoverageLedgerClient};
 use covered_vault::{CoveredVault, CoveredVaultClient};
-use plimsoll_types::{Role, Tier};
+use plimsoll_types::{AggregationStrategy, Role, Tier};
 use reporter_registry::{ReporterRegistry, ReporterRegistryClient};
 use soroban_sdk::{
     testutils::{Address as _, Events as _, Ledger as _},
@@ -282,7 +282,17 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
     let f = setup();
     let mut events: std::vec::Vec<EventRecord> = std::vec::Vec::new();
 
-    f.ledger.list_asset(&f.sac);
+    f.ledger.list_asset(&f.sac, &None);
+    events.extend(take(&f.env, &f.ledger_id));
+
+    f.ledger
+        .set_asset_tag(&f.sac, &plimsoll_types::AssetTag::Stablecoin);
+    events.extend(take(&f.env, &f.ledger_id));
+
+    let hook = Address::generate(&f.env);
+    f.ledger.set_coverage_hook(&Some(hook));
+    events.extend(take(&f.env, &f.ledger_id));
+    f.ledger.set_coverage_hook(&None);
     events.extend(take(&f.env, &f.ledger_id));
 
     let sequence = f.env.ledger().sequence();
@@ -323,6 +333,29 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
         &BytesN::from_array(&f.env, &[4; 32]),
         &soroban_sdk::String::from_str(&f.env, "https://example.org/published.pdf"),
     );
+    events.extend(take(&f.env, &f.ledger_id));
+
+    f.env.ledger().set_timestamp(T0 + 60);
+    f.ledger.post_reserve_delta(
+        &f.issuer,
+        &f.sac,
+        &(10 * UNIT),
+        &(T0 + 60),
+        &BytesN::from_array(&f.env, &[5; 32]),
+        &soroban_sdk::String::from_str(&f.env, "https://issuer.example/reserves.pdf"),
+    );
+    events.extend(take(&f.env, &f.ledger_id));
+
+    f.ledger.set_supply_feed(
+        &f.sac,
+        &soroban_sdk::String::from_str(&f.env, "horizon:USD:GABC"),
+    );
+    events.extend(take(&f.env, &f.ledger_id));
+
+    f.ledger.clear_supply_feed(&f.sac);
+    events.extend(take(&f.env, &f.ledger_id));
+
+    f.ledger.set_report_rate_limit(&60);
     events.extend(take(&f.env, &f.ledger_id));
 
     // The registry address stands in as the token: enabling does not call it,
@@ -380,6 +413,7 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
         "native_supply_enabled",
         "paused",
         "unpaused",
+        "aggregation_strategy_set",
         "admin_transferred",
         "upgrade_proposed",
         "upgrade_cancelled",
@@ -400,7 +434,7 @@ fn coverage_ledger_event_schema_matches_the_snapshot() {
 #[test]
 fn covered_vault_event_schema_matches_the_snapshot() {
     let f = setup();
-    f.ledger.list_asset(&f.sac);
+    f.ledger.list_asset(&f.sac, &None);
 
     let sequence = f.env.ledger().sequence();
     f.ledger.post_supply(
@@ -434,9 +468,25 @@ fn covered_vault_event_schema_matches_the_snapshot() {
     );
     let vault = CoveredVaultClient::new(&f.env, &vault_id);
     let user = Address::generate(&f.env);
+    let treasury = Address::generate(&f.env);
     soroban_sdk::token::StellarAssetClient::new(&f.env, &f.sac).mint(&user, &(100 * UNIT));
 
     let mut events: std::vec::Vec<EventRecord> = std::vec::Vec::new();
+
+    vault.set_approved_reserve(&f.sac, &true);
+    events.extend(take(&f.env, &vault_id));
+
+    vault.set_reserve_whitelist_enabled(&true);
+    events.extend(take(&f.env, &vault_id));
+
+    vault.pause();
+    events.extend(take(&f.env, &vault_id));
+
+    vault.unpause();
+    events.extend(take(&f.env, &vault_id));
+
+    vault.set_fee(&250, &treasury);
+    events.extend(take(&f.env, &vault_id));
 
     vault.deposit(&user, &(40 * UNIT));
     events.extend(take(&f.env, &vault_id));
@@ -459,7 +509,15 @@ fn covered_vault_event_schema_matches_the_snapshot() {
 
     let names: std::vec::Vec<&str> = events.iter().map(|event| event.name.as_str()).collect();
     for expected in [
+        "reserve_approval_changed",
+        "reserve_whitelist_toggled",
+        "paused",
+        "unpaused",
+        "fee_set",
+        "fee_charged",
         "deposited",
+        "reserve_snapshot_recorded",
+        "withdrawal_queued",
         "withdrawn",
         "bond_locked",
         "bond_withdrawn",
